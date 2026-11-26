@@ -72,9 +72,10 @@ async def global_postback(request: Request):
             if sales_time_str:
                 sales_time_str = sales_time_str.replace(" ", "T")
 
-            db.collection("orders").document(str(transaction_id)).set({
+            order_id_str = str(p.get("order_id", "")).strip()
+            payload_doc = {
                 "transaction_id": str(transaction_id),
-                "order_id": str(p.get("order_id", "")),
+                "order_id": order_id_str,
                 "campaign_id": str(p.get("campaign_id", "")),
                 "product_id": str(p.get("product_id", "")),
                 "quantity": safe_int(p.get("quantity")),
@@ -92,7 +93,34 @@ async def global_postback(request: Request):
                 "ip": str(p.get("ip", "")),
                 "created_at": firestore.SERVER_TIMESTAMP,
                 "raw": p
-            }, merge=True)
+            }
+
+            # Nếu đơn hàng với order_id này đã tồn tại trên Firestore thì cập nhật trực tiếp lên document gốc (tránh tạo đơn trùng)
+            updated_existing = False
+            if order_id_str:
+                existing_docs = list(db.collection("orders").where("order_id", "==", order_id_str).stream())
+                if existing_docs:
+                    for ex_doc in existing_docs:
+                        update_fields = {k: v for k, v in payload_doc.items() if k not in ("transaction_id", "created_at")}
+                        db.collection("orders").document(ex_doc.id).set(update_fields, merge=True)
+                    updated_existing = True
+
+            if not updated_existing:
+                db.collection("orders").document(str(transaction_id)).set(payload_doc, merge=True)
+
+            # Xóa cache ví user & báo cáo Admin để số liệu cập nhật tức thì trên web
+            try:
+                from routes.user import USER_WALLETS_CACHE, USER_HISTORY_CACHE, LEADERBOARD_CACHE
+                from routes.admin import ADMIN_REPORTS_CACHE, ADMIN_USERS_CACHE
+                email_key = str(p.get("utm_source", "")).strip().lower()
+                if email_key:
+                    USER_WALLETS_CACHE.pop(email_key, None)
+                    USER_HISTORY_CACHE.pop(email_key, None)
+                LEADERBOARD_CACHE["last_updated"] = 0
+                ADMIN_REPORTS_CACHE["last_updated"] = 0
+                ADMIN_USERS_CACHE["last_updated"] = 0
+            except Exception:
+                pass
             
     except Exception as db_err:
         print(f"ERROR: Failed to save order to Firestore: {db_err}")
