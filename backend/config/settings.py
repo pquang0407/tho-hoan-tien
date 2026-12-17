@@ -31,6 +31,10 @@ ADMIN_EMAIL2 = os.getenv("ADMIN_EMAIL2")
 ADMIN_EMAIL3 = os.getenv("ADMIN_EMAIL3")
 ADMIN_EMAIL4 = os.getenv("ADMIN_EMAIL4")
 
+# Zalo Bot Conversion API Auth
+BOT_API_KEY = os.getenv("BOT_API_KEY", "").strip()
+BOT_ALLOWED_EMAIL = os.getenv("BOT_ALLOWED_EMAIL", "").strip().lower()
+
 # Ecomobi / Passio Tokens
 ECOMOBI_TOKEN = os.getenv("ECOMOBI_TOKEN", "TcnmZAzAGPXxZjYWXfIIi")
 ECOMOBI_TOKEN_PRIVATE = os.getenv("ECOMOBI_TOKEN_PRIVATE", "RULHLFzljfyxykOJaztlo")

@@ -184,3 +184,73 @@ class SecurityTests(unittest.TestCase):
                 with self.assertRaises(HTTPException):
                     clean(url)
                 get.assert_called_once()
+
+    def test_bot_api_key_conversion_security_and_rate_limits(self):
+        valid_key = "b" * 64
+        allowed_email = "bot-admin@example.org"
+        bot_headers = {"X-Bot-Key": valid_key}
+        valid_body = dict(
+            platform="shopee",
+            original_url="https://shopee.vn/product/123/456",
+            user_email=allowed_email,
+        )
+
+        with patch.dict(
+            os.environ,
+            {"BOT_API_KEY": valid_key, "BOT_ALLOWED_EMAIL": allowed_email},
+        ):
+            # 1. Không có thông tin xác thực -> 401
+            self.assertEqual(self.client.post("/api/convert", json=valid_body).status_code, 401)
+
+            # 2. Sai khóa -> 401
+            self.assertEqual(
+                self.client.post("/api/convert", json=valid_body, headers={"X-Bot-Key": "x" * 64}).status_code,
+                401,
+            )
+
+            # 3. Đúng khóa nhưng giả mạo email khác -> 403
+            spoof_body = dict(valid_body, user_email="victim@example.org")
+            self.assertEqual(
+                self.client.post("/api/convert", json=spoof_body, headers=bot_headers).status_code,
+                403,
+            )
+
+            # 4. Khóa bot tuyệt đối không truy cập được ví, lịch sử, rút tiền hay Admin -> 401
+            self.assertEqual(self.client.get("/api/user/wallet", headers=bot_headers).status_code, 401)
+            self.assertEqual(self.client.get("/api/user/history", headers=bot_headers).status_code, 401)
+            self.assertEqual(
+                self.client.post(
+                    "/api/withdrawals",
+                    json={"amount": 30000, "user_email": allowed_email, "bank_info": "test bank"},
+                    headers=bot_headers,
+                ).status_code,
+                401,
+            )
+            self.assertEqual(self.client.get("/api/admin/users", headers=bot_headers).status_code, 401)
+
+            # 5. Bot đúng khóa, đúng email -> vượt qua auth & kiểm tra URL bình thường
+            # Đồng thời gửi 15 lần liên tiếp KHÔNG bị giới hạn nhầm ở mức 12 lần/phút
+            bad_url_body = dict(valid_body, original_url="https://example.org")
+            for _ in range(15):
+                resp = self.client.post("/api/convert", json=bad_url_body, headers=bot_headers)
+                self.assertEqual(resp.status_code, 400)
+
+            # 6. Khóa ngắn hơn 32 ký tự -> bị từ chối 401
+            with patch.dict(os.environ, {"BOT_API_KEY": "short_key_123"}):
+                self.assertEqual(
+                    self.client.post("/api/convert", json=valid_body, headers={"X-Bot-Key": "short_key_123"}).status_code,
+                    401,
+                )
+
+            # 7. Web user đăng nhập Firebase vẫn hoạt động bình thường và giữ nguyên giới hạn 12 lần/phút
+            app.state.limiter.reset()
+            web_body = dict(platform="shopee", original_url="https://example.org", user_email="test@example.org")
+            for _ in range(12):
+                self.assertEqual(
+                    self.client.post("/api/convert", json=web_body, headers=self.headers).status_code,
+                    400,
+                )
+            self.assertEqual(
+                self.client.post("/api/convert", json=web_body, headers=self.headers).status_code,
+                429,
+            )

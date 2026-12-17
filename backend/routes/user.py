@@ -14,7 +14,7 @@ from urllib.parse import quote
 import re
 
 from config.database import db
-from config.limiter import limiter, check_account_limit
+from config.limiter import limiter, check_account_limit, check_convert_limit
 from config.settings import (
     BASE_DOMAIN,
     SHOPEE_AFFILIATE_ID,
@@ -27,7 +27,7 @@ from config.settings import (
     ADDLIVETAG_API_KEY
 )
 from routes.redirect import SHORT_URL_CACHE
-from middleware.auth import get_user_ratios, verified_email
+from middleware.auth import get_user_ratios, verified_email, verify_conversion_identity
 from utils.shortener import generate_short_code
 from utils.url_cleaner import validate_product_url, clean_shopee_url, clean_lazada_url
 from utils.tracking import save_tracking_code_mapping, generate_dynamic_sub_id
@@ -131,10 +131,10 @@ def calculate_wallet(email, transaction=None):
     return res_data
 
 @router.post("/api/convert")
-@limiter.limit("12/minute")
+@limiter.limit("60/minute")
 def convert_link(request: Request, body: LinkRequest):
-    body.user_email = verified_email(request, body.user_email)
-    check_account_limit("convert", body.user_email)
+    body.user_email, is_bot = verify_conversion_identity(request, body.user_email)
+    check_convert_limit(request, body.user_email, is_bot)
     headers = {
         "Authorization": f"Token {AT_API_KEY}",
         "Content-Type": "application/json",
