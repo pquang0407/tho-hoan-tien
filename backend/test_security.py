@@ -12,6 +12,7 @@ with patch.dict(sys.modules, {"config.database": fake_db}):
     from middleware.auth import firebase_auth
     from utils.url_cleaner import requests
     from main import app
+    from routes import webhook
     from routes import admin
     from routes import user
     from utils.url_cleaner import clean_lazada_url, clean_shopee_url, validate_product_url
@@ -84,14 +85,93 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(response.status_code, 409)
             admin.db.transaction.return_value.update.assert_not_called()
 
-    def test_webhook(self):
+    def test_webhook_credentials(self):
         with patch.dict(os.environ, POSTBACK_SECRET=""):
-            self.assertEqual(self.client.get("/api/postback").status_code, 503)
+            self.assertEqual(self.client.get("/api/postback").status_code, 200)
+            self.assertEqual(self.client.get("/api/postback", headers={"X-Postback-Secret": "bad"}).status_code, 503)
         with patch.dict(os.environ, POSTBACK_SECRET="a"*32):
-            self.assertEqual(self.client.get("/api/postback").status_code, 403)
             headers = {"X-Postback-Secret": "a"*32}
             self.assertEqual(self.client.post("/api/postback", json={}, headers=headers).status_code, 200)
             self.assertEqual(self.client.get("/api/postback?transaction_id=1&reward=NaN", headers=headers).status_code, 400)
+            self.assertEqual(self.client.get("/api/postback?postback_secret=bad").status_code, 400)
+            with patch.object(webhook.requests, "get") as get:
+                response = self.client.post("/api/postback", json={
+                    "order_id": "123", "transaction_id": "456", "postback_secret": "bad"})
+                self.assertEqual(response.status_code, 403)
+                get.assert_not_called()
+
+    def test_unsigned_postback_uses_only_publisher_data(self):
+        with patch.object(webhook, "AT_API_KEY", "test"), patch.object(webhook, "db") as db, \
+                patch.object(webhook.requests, "get") as get:
+            db.collection.return_value.document.return_value.get.return_value.exists = False
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {"data": [{
+                "transaction_id": "order-1", "conversion_id": 123, "commission": 10,
+                "status": 0, "is_confirmed": 0, "utm_source": "owner@example.org",
+            }]}
+            response = self.client.get("/api/postback", params={
+                "transaction_id": "123", "order_id": "order-1", "reward": "999999",
+                "utm_source": "other@example.org", "is_confirmed": 1, "status": 1,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(get.call_args.kwargs["params"]["transaction_id"], "order-1")
+            self.assertFalse(get.call_args.kwargs["allow_redirects"])
+            saved = db.collection.return_value.document.return_value.set.call_args.args[0]
+            self.assertEqual(saved["utm_source"], "owner@example.org")
+            self.assertEqual(saved["reward"], 10)
+            self.assertEqual(saved["confirmed"], 0)
+            self.assertNotIn("other@example.org", str(saved))
+
+    def test_unmatched_and_unavailable_publisher(self):
+        with patch.object(webhook, "AT_API_KEY", "test"), patch.object(webhook, "db") as db, \
+                patch.object(webhook.requests, "get") as get:
+            payload = {"transaction_id": "123", "order_id": "order-1"}
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {"data": [{"transaction_id": "order-1", "conversion_id": 9}]}
+            self.assertEqual(self.client.post("/api/postback", json=payload).status_code, 503)
+            get.side_effect = requests.Timeout()
+            self.assertEqual(self.client.post("/api/postback", json=payload).status_code, 503)
+            self.assertEqual(db.collection.call_count, 2)
+            for call in db.collection.call_args_list:
+                self.assertEqual(call.args, ("postback_review",))
+            refs = db.collection.return_value.document.call_args_list
+            self.assertEqual(refs[0], refs[1])
+
+    def test_confirmed_publisher_order_updates_existing_record(self):
+        with patch.object(webhook, "AT_API_KEY", "test"), patch.object(webhook, "db") as db, \
+                patch.object(webhook.requests, "get") as get:
+            get.return_value.status_code = 200
+            row = {"transaction_id": "abc", "conversion_id": 42, "utm_source": "test@example.org",
+                   "commission": 15000, "is_confirmed": 1, "status": 1}
+            get.return_value.json.return_value = {"data": [row]}
+            previous = MagicMock(id="old")
+            previous.to_dict.return_value = {"utm_source": "test@example.org"}
+            db.collection.return_value.where.return_value.stream.return_value = [previous]
+            result = self.client.get("/api/postback?transaction_id=42&order_id=abc")
+            self.assertEqual(result.status_code, 200)
+            db.collection.return_value.document.assert_called_once_with("old")
+            saved = db.collection.return_value.document.return_value.set.call_args.args[0]
+            self.assertEqual(saved["confirmed"], 1)
+            self.assertEqual(saved["reward"], 15000)
+            db.reset_mock()
+            get.return_value.json.return_value = {"data": [row, dict(row, conversion_id=43)]}
+            self.assertEqual(self.client.get("/api/postback?transaction_id=42&order_id=abc").status_code, 503)
+            db.collection.assert_called_once_with("postback_review")
+
+    def test_ecomobi_review_and_form(self):
+        payload = {"transaction_id": "sale-1", "sub1": "test@example.org", "payout": "90", "status": "approved"}
+        with patch.object(webhook, "db") as db, patch.dict(os.environ, POSTBACK_SECRET="a"*32):
+            result = self.client.post("/api/postback", data=payload)
+            self.assertEqual(result.json()["status"], "pending_verification")
+            db.collection.assert_called_once_with("postback_review")
+            db.reset_mock()
+            payload["postback_secret"] = "a"*32
+            result = self.client.post("/api/postback", data=payload)
+            self.assertEqual(result.status_code, 200)
+            db.collection.assert_called_once_with("orders")
+            saved = db.collection.return_value.document.return_value.set.call_args.args[0]
+            self.assertNotIn("postback_secret", saved["raw"])
+            self.assertEqual(saved["confirmed"], 1)
 
     def test_marketplace_redirects(self):
         validate_product_url("https://shopee.vn/product/1/2", "shopee")

@@ -1,35 +1,128 @@
+import hashlib
 import os
+import re
+import requests
+from limits import parse
+from starlette.concurrency import run_in_threadpool
+from urllib.parse import parse_qsl
+from config.settings import AT_API_KEY
 import secrets
 import math
 from fastapi import APIRouter, Request, HTTPException
 from firebase_admin import firestore
 from config.database import db
 from config.limiter import limiter
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 router = APIRouter()
+
+LOOKUP_LIMIT = parse("60/minute")
+REVIEW_LIMIT = parse("30/minute")
+IDENTIFIER = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+def verified_access_trade(order_id, conversion_id):
+    """Use only publisher API fields. The unsigned callback is just a lookup hint."""
+    if not AT_API_KEY:
+        raise HTTPException(503, "Publisher API chưa cấu hình.")
+    if not limiter.limiter.hit(LOOKUP_LIMIT, "postback-lookup"):
+        raise HTTPException(429, "Too many lookups")
+    now = datetime.now(timezone.utc)
+    try:
+        response = requests.get(
+            "https://api.accesstrade.vn/v1/transactions",
+            headers={"Authorization": f"Token {AT_API_KEY}", "Content-Type": "application/json"},
+            params={
+                "transaction_id": order_id,
+                "since": (now - timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "until": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "limit": 100,
+            },
+            timeout=(3, 7), allow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise HTTPException(503, "Publisher API unavailable")
+        result = response.json()
+    except (requests.RequestException, ValueError):
+        raise HTTPException(503, "Publisher API unavailable")
+    if not isinstance(result, dict) or result.get("success") is False or not isinstance(result.get("data"), list):
+        raise HTTPException(503, "Invalid publisher response")
+    # AT names the merchant order transaction_id and the postback ID conversion_id.
+    matches = [row for row in result["data"] if isinstance(row, dict)
+               and str(row.get("transaction_id")) == order_id
+               and str(row.get("conversion_id")) == conversion_id]
+    # This app keeps one wallet entry per order. Never replace a whole order
+    # with one item when the report contains multiple conversion lines.
+    if len(matches) != 1 or len(result["data"]) != 1 or str(result.get("total", 1)) != "1":
+        raise HTTPException(503, "Chưa đối soát được giao dịch. Vui lòng gửi lại.")
+    row = matches[0]
+    email = str(row.get("utm_source") or row.get("_utm_source") or "").strip().lower()
+    status = str(row.get("status"))
+    confirmed = str(row.get("is_confirmed"))
+    if (not email or status not in ("0", "1", "2") or confirmed not in ("0", "1")
+            or row.get("commission") in ("", None)):
+        raise HTTPException(503, "Incomplete publisher response")
+    return {
+        "transaction_id": conversion_id, "order_id": order_id,
+        "utm_source": email, "utm_medium": row.get("utm_medium", ""),
+        "utm_content": row.get("utm_content", ""), "utm_campaign": row.get("utm_campaign", ""),
+        "campaign_id": row.get("campaign_id") or row.get("merchant", ""),
+        "product_id": row.get("product_id", ""), "quantity": row.get("product_quantity", 1),
+        "product_price": row.get("product_price", 0), "reward": row["commission"],
+        "status": status, "is_confirmed": int(status == "1" and confirmed == "1"),
+        "sales_time": row.get("transaction_time", ""),
+    }
+
+
+def record_for_review(provider, transaction_id, order_id):
+    # Never store caller-provided amounts, identities or credentials as trusted orders.
+    if not limiter.limiter.hit(REVIEW_LIMIT, "postback-review"):
+        raise HTTPException(429, "Too many pending notifications")
+    key = hashlib.sha256(f"{provider}|{transaction_id}|{order_id}".encode()).hexdigest()
+    db.collection("postback_review").document(key).set({
+        "provider": provider, "transaction_id": transaction_id,
+        "order_id": order_id, "received_at": firestore.SERVER_TIMESTAMP,
+    }, merge=True)
+    return {"success": True, "status": "pending_verification"}
+
 
 @router.api_route("/api/postback", methods=["GET", "POST"])
 @limiter.limit("120/minute")
 async def global_postback(request: Request):
-    secret = os.getenv("POSTBACK_SECRET", "")
-    if len(secret) < 32:
-        raise HTTPException(503, "Webhook chưa cấu hình.")
-    supplied = request.headers.get("X-Postback-Secret", "")
-    if not secrets.compare_digest(secret.encode(), supplied.encode()):
-        raise HTTPException(403, "Forbidden")
     p = dict(request.query_params)
+    supplied = request.headers.get("X-Postback-Secret")
+    if "postback_secret" in p:
+        raise HTTPException(400, "Không truyền khóa qua URL.")
     if request.method == "POST" and await request.body():
         try:
-            payload = await request.json()
+            if request.headers.get("content-type", "").split(";")[0].strip().lower() == "application/x-www-form-urlencoded":
+                payload = dict(parse_qsl((await request.body()).decode(), max_num_fields=100))
+            else:
+                payload = await request.json()
         except ValueError:
-            raise HTTPException(400, "Invalid JSON")
+            raise HTTPException(400, "Invalid payload")
         if not isinstance(payload, dict):
             raise HTTPException(400, "Invalid payload")
+        body_secret = payload.pop("postback_secret", None)
+        if body_secret is not None:
+            if supplied is not None or not isinstance(body_secret, str):
+                raise HTTPException(400, "Invalid credentials")
+            supplied = body_secret
         p.update(payload)
     if any(isinstance(value, (dict, list)) for value in p.values()):
         raise HTTPException(400, "Invalid payload")
+    if supplied is not None:
+        secret = os.getenv("POSTBACK_SECRET", "")
+        if len(secret) < 32:
+            raise HTTPException(503, "Webhook chưa cấu hình.")
+        if not secrets.compare_digest(secret.encode(), supplied.encode()):
+            raise HTTPException(403, "Forbidden")
+    if not p:
+        return {"success": True, "message": "Ping ok"}
+    return await run_in_threadpool(process_postback, p, supplied is not None)
 
+
+def process_postback(p, authenticated):
     def safe_float(val):
         try: return float(val) if val else 0.0
         except ValueError: return 0.0
@@ -38,22 +131,34 @@ async def global_postback(request: Request):
         try: return int(val) if val else 0
         except (ValueError, OverflowError): return 0
 
-    # --- ACCESSTRADE WEBHOOK ---
-    transaction_id = p.get("transaction_id")
-    if not transaction_id:
-        return {"success": True, "message": "Ping ok"}
-
-    if "/" in str(transaction_id) or len(str(transaction_id)) > 256:
+    transaction_id = str(p.get("transaction_id") or "").strip()
+    order_id = str(p.get("order_id") or "").strip()
+    if not IDENTIFIER.fullmatch(transaction_id) or transaction_id in (".", ".."):
         raise HTTPException(400, "Invalid transaction")
+    is_ecomobi = "sub1" in p or "payout" in p
+    if not authenticated:
+        if order_id and not IDENTIFIER.fullmatch(order_id):
+            raise HTTPException(400, "Invalid order")
+        if is_ecomobi:
+            if not p.get("sub1") or "payout" not in p:
+                raise HTTPException(400, "Incomplete notification")
+            return record_for_review("ecomobi", transaction_id, order_id)
+        if not order_id or not transaction_id.isdecimal():
+            raise HTTPException(400, "Missing order or conversion ID")
+        try:
+            p = verified_access_trade(order_id, transaction_id)
+        except HTTPException as exc:
+            if exc.status_code == 503:
+                record_for_review("accesstrade", transaction_id, order_id)
+            raise
+
     for key in ("reward", "product_price", "sale_amount", "payout", "quantity", "is_confirmed"):
         try:
             value = float(p.get(key) or 0)
             if not math.isfinite(value) or abs(value) > 10**15:
                 raise ValueError
-        except (ValueError, OverflowError):
+        except (TypeError, ValueError, OverflowError):
             raise HTTPException(400, "Invalid number")
-    is_ecomobi = "sub1" in p or "payout" in p
-
     try:
         if is_ecomobi:
             email = str(p.get("sub1") or "").strip().lower()
@@ -124,13 +229,25 @@ async def global_postback(request: Request):
             if order_id_str:
                 existing_docs = list(db.collection("orders").where("order_id", "==", order_id_str).stream())
                 if existing_docs:
+                    if not authenticated:
+                        owner = str(existing_docs[0].to_dict().get("utm_source") or "").strip().lower()
+                        if len(existing_docs) != 1 or owner != payload_doc["utm_source"]:
+                            record_for_review("accesstrade", transaction_id, order_id)
+                            raise HTTPException(409, "Đơn hàng cần đối soát.")
                     for ex_doc in existing_docs:
                         update_fields = {k: v for k, v in payload_doc.items() if k not in ("transaction_id", "created_at")}
                         db.collection("orders").document(ex_doc.id).set(update_fields, merge=True)
                     updated_existing = True
 
             if not updated_existing:
-                db.collection("orders").document(str(transaction_id)).set(payload_doc, merge=True)
+                target = db.collection("orders").document(transaction_id)
+                if not authenticated:
+                    # A callback must not overwrite an unrelated existing document by ID.
+                    snapshot = target.get()
+                    if snapshot.exists and str(snapshot.to_dict().get("order_id")) != order_id:
+                        record_for_review("accesstrade", transaction_id, order_id)
+                        raise HTTPException(409, "Mã giao dịch cần đối soát.")
+                target.set(payload_doc, merge=True)
 
         from routes.user import USER_WALLETS_CACHE, USER_HISTORY_CACHE, LEADERBOARD_CACHE
         from routes.admin import ADMIN_REPORTS_CACHE, ADMIN_USERS_CACHE
@@ -140,10 +257,9 @@ async def global_postback(request: Request):
         LEADERBOARD_CACHE["last_updated"] = 0
         ADMIN_REPORTS_CACHE["last_updated"] = 0
         ADMIN_USERS_CACHE["last_updated"] = 0
-    except Exception as db_err:
-        print(f"ERROR: Failed to save order to Firestore: {db_err}")
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail="Database write failure")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="Database write failure") from None
 
     return {"success": True}
