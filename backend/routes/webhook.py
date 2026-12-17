@@ -1,19 +1,34 @@
+import os
+import secrets
+import math
 from fastapi import APIRouter, Request, HTTPException
 from firebase_admin import firestore
 from config.database import db
+from config.limiter import limiter
 from datetime import datetime
 
 router = APIRouter()
 
 @router.api_route("/api/postback", methods=["GET", "POST"])
+@limiter.limit("120/minute")
 async def global_postback(request: Request):
+    secret = os.getenv("POSTBACK_SECRET", "")
+    if len(secret) < 32:
+        raise HTTPException(503, "Webhook chưa cấu hình.")
+    supplied = request.headers.get("X-Postback-Secret", "")
+    if not secrets.compare_digest(secret.encode(), supplied.encode()):
+        raise HTTPException(403, "Forbidden")
     p = dict(request.query_params)
-    if request.method == "POST":
+    if request.method == "POST" and await request.body():
         try:
-            body_json = await request.json()
-            p.update(body_json)
-        except Exception as ex:
-            print(f"Error parsing POST JSON body: {ex}")
+            payload = await request.json()
+        except ValueError:
+            raise HTTPException(400, "Invalid JSON")
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Invalid payload")
+        p.update(payload)
+    if any(isinstance(value, (dict, list)) for value in p.values()):
+        raise HTTPException(400, "Invalid payload")
 
     def safe_float(val):
         try: return float(val) if val else 0.0
@@ -21,18 +36,27 @@ async def global_postback(request: Request):
         
     def safe_int(val):
         try: return int(val) if val else 0
-        except ValueError: return 0
+        except (ValueError, OverflowError): return 0
 
     # --- ACCESSTRADE WEBHOOK ---
     transaction_id = p.get("transaction_id")
     if not transaction_id:
         return {"success": True, "message": "Ping ok"}
 
+    if "/" in str(transaction_id) or len(str(transaction_id)) > 256:
+        raise HTTPException(400, "Invalid transaction")
+    for key in ("reward", "product_price", "sale_amount", "payout", "quantity", "is_confirmed"):
+        try:
+            value = float(p.get(key) or 0)
+            if not math.isfinite(value) or abs(value) > 10**15:
+                raise ValueError
+        except (ValueError, OverflowError):
+            raise HTTPException(400, "Invalid number")
     is_ecomobi = "sub1" in p or "payout" in p
 
     try:
         if is_ecomobi:
-            email = p.get("sub1", "")
+            email = str(p.get("sub1") or "").strip().lower()
             reward = safe_float(p.get("payout"))
             product_price = safe_float(p.get("sale_amount"))
             status_str = str(p.get("status", "")).lower()
@@ -84,7 +108,7 @@ async def global_postback(request: Request):
                 "sales_time": sales_time_str,
                 "status": safe_int(p.get("status")),
                 "confirmed": safe_int(p.get("is_confirmed")),
-                "utm_source": str(p.get("utm_source", "")),
+                "utm_source": str(p.get("utm_source") or "").strip().lower(),
                 "utm_campaign": str(p.get("utm_campaign", "")),
                 "utm_medium": str(p.get("utm_medium", "")),
                 "utm_content": str(p.get("utm_content", "")),
@@ -108,24 +132,18 @@ async def global_postback(request: Request):
             if not updated_existing:
                 db.collection("orders").document(str(transaction_id)).set(payload_doc, merge=True)
 
-            # Xóa cache ví user & báo cáo Admin để số liệu cập nhật tức thì trên web
-            try:
-                from routes.user import USER_WALLETS_CACHE, USER_HISTORY_CACHE, LEADERBOARD_CACHE
-                from routes.admin import ADMIN_REPORTS_CACHE, ADMIN_USERS_CACHE
-                email_key = str(p.get("utm_source", "")).strip().lower()
-                if email_key:
-                    USER_WALLETS_CACHE.pop(email_key, None)
-                    USER_HISTORY_CACHE.pop(email_key, None)
-                LEADERBOARD_CACHE["last_updated"] = 0
-                ADMIN_REPORTS_CACHE["last_updated"] = 0
-                ADMIN_USERS_CACHE["last_updated"] = 0
-            except Exception:
-                pass
-            
+        from routes.user import USER_WALLETS_CACHE, USER_HISTORY_CACHE, LEADERBOARD_CACHE
+        from routes.admin import ADMIN_REPORTS_CACHE, ADMIN_USERS_CACHE
+        email_key = email if is_ecomobi else payload_doc["utm_source"]
+        USER_WALLETS_CACHE.pop(email_key, None)
+        USER_HISTORY_CACHE.pop(email_key, None)
+        LEADERBOARD_CACHE["last_updated"] = 0
+        ADMIN_REPORTS_CACHE["last_updated"] = 0
+        ADMIN_USERS_CACHE["last_updated"] = 0
     except Exception as db_err:
         print(f"ERROR: Failed to save order to Firestore: {db_err}")
         import traceback
         traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Database write failure: {str(db_err)}")
+        raise HTTPException(status_code=500, detail="Database write failure")
 
     return {"success": True}

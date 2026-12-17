@@ -3,6 +3,7 @@ import "../assets/styles/History.css";
 import FloatingCarrots from "../components/FloatingCarrots";
 
 const History = ({ user }) => {
+    const [loadError, setLoadError] = useState("");
     const [orders, setOrders] = useState([]);
     const [loading, setLoading] = useState(true);
 
@@ -15,10 +16,14 @@ const History = ({ user }) => {
         setLoading(true);
         try {
             const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
-            const res = await fetch(`${API}/api/user/history?email=${user.email}`);
+            const res = await fetch(`${API}/api/user/history`, {
+                headers: { Authorization: `Bearer ${await user.getIdToken()}` }
+            });
             const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || "Vui lòng thử lại sau.");
             setOrders(data.orders || []);
         } catch (err) {
+            setLoadError(err.message);
             console.error("Lỗi lấy lịch sử đơn hàng:", err);
         } finally {
             setLoading(false);
@@ -45,6 +50,7 @@ const History = ({ user }) => {
     return (
         <div className="history-page fade-in">
             <h1 className="page-title">📜 Lịch sử săn deal</h1>
+            {loadError && <p role="alert">{loadError}</p>}
             <p className="page-subtitle">Theo dõi các đơn hàng và tiến độ đối soát tích điểm ưu đãi của bạn</p>
 
             <div className="history-card-section">
@@ -63,24 +69,24 @@ const History = ({ user }) => {
                         <tbody>
                             {orders.map((order, i) => (
                                 <tr key={i} className="history-table-row">
-                                    <td>
+                                    <td data-label="Mã đơn hàng">
                                         <code className="styled-order-code">{order.order_id || 'N/A'}</code>
                                     </td>
-                                    <td className="time-col">
+                                    <td data-label="Ngày mua" className="time-col">
                                         {order.time ? new Date(order.time).toLocaleString('vi-VN') : '--'}
                                     </td>
-                                    <td>
+                                    <td data-label="Nền tảng">
                                         <span className={`badge-platform ${getPlatformClass(order.merchant)}`}>
                                             {getPlatformName(order.merchant)}
                                         </span>
                                     </td>
-                                    <td className="amount-col-sales">
+                                    <td data-label="Giá trị đơn" className="amount-col-sales">
                                         {Math.round(parseFloat(order.amount || 0)).toLocaleString("vi-VN")}đ
                                     </td>
-                                    <td className={`amount-col-cashback ${order.status === 'rejected' ? 'rejected-amount' : ''}`}>
+                                    <td data-label="Ưu đãi tích lũy" className={`amount-col-cashback ${order.status === 'rejected' ? 'rejected-amount' : ''}`}>
                                         {order.status === 'rejected' ? '' : '+'}{Math.round(parseFloat(order.cashback || 0)).toLocaleString("vi-VN")} 🥕
                                     </td>
-                                    <td>
+                                    <td data-label="Trạng thái">
                                         <span className={`status-badge ${order.status === 'pending' ? 'waiting' : order.status === 'approved' ? 'approved' : 'rejected'}`}>
                                             <span className="badge-glow-dot"></span>
                                             {order.status === 'pending' && "Chờ xử lý"}
@@ -91,7 +97,7 @@ const History = ({ user }) => {
                                 </tr>
                             ))}
 
-                            {orders.length === 0 && !loading && (
+                            {orders.length === 0 && !loadError && !loading && (
                                 <tr>
                                     <td colSpan="6" className="empty-history-cell">
                                         <div className="empty-history-view">

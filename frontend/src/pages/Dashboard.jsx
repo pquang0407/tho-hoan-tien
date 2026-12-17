@@ -10,12 +10,6 @@ const BackIcon = () => (
     </svg>
 );
 
-const LockIcon = () => (
-    <svg className="btn-icon-svg" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"></path>
-    </svg>
-);
-
 const ClipboardIcon = () => (
     <svg className="paste-icon-svg" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2"></path>
@@ -63,6 +57,7 @@ const Dashboard = ({ user }) => {
                 {
                     method: "POST",
                     headers: {
+                        Authorization: `Bearer ${await user.getIdToken()}`,
                         "Content-Type": "application/json",
                     },
                     body: JSON.stringify({
@@ -94,15 +89,6 @@ const Dashboard = ({ user }) => {
         }
     };
 
-    const adminEmails = [
-        import.meta.env.VITE_ADMIN_EMAIL,
-        import.meta.env.VITE_ADMIN_EMAIL2,
-        import.meta.env.VITE_ADMIN_EMAIL3,
-        import.meta.env.VITE_ADMIN_EMAIL4
-    ].filter(Boolean);
-
-    const isAdmin = user && adminEmails.includes(user.email);
-
     return (
         <div className="dashboard-container">
             {/* Header Navigation */}
@@ -116,7 +102,7 @@ const Dashboard = ({ user }) => {
                         <span>Trang Chủ</span>
                     </button>
                 </div>
-                <h1 className="page-title-main">Chuyển đổi link săn deal ✨</h1>
+                <h1 className="page-title-main">Tạo link săn deal</h1>
             </div>
 
             {/* Inspirational Quote Card */}
@@ -129,19 +115,25 @@ const Dashboard = ({ user }) => {
             <div className="platform-tabs">
                 <button
                     className={`tab-btn ${activeTab === 'shopee' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('shopee')}
+                    aria-pressed={activeTab === 'shopee'}
+                    disabled={isConverting}
+                    onClick={() => { setActiveTab('shopee'); setShowResult(false); setError(''); }}
                 >
-                    <span className="tab-icon">🛍️</span> Shp
+                    <span className="tab-icon">🛍️</span> Shopee
                 </button>
                 <button
                     className={`tab-btn ${activeTab === 'lazada' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('lazada')}
+                    aria-pressed={activeTab === 'lazada'}
+                    disabled={isConverting}
+                    onClick={() => { setActiveTab('lazada'); setShowResult(false); setError(''); }}
                 >
                     <span className="tab-icon">💙</span> Lazada
                 </button>
                 <button
                     className={`tab-btn ${activeTab === 'tiktok' ? 'active' : ''}`}
-                    onClick={() => setActiveTab('tiktok')}
+                    aria-pressed={activeTab === 'tiktok'}
+                    disabled={isConverting}
+                    onClick={() => { setActiveTab('tiktok'); setShowResult(false); setError(''); }}
                 >
                     <span className="tab-icon">🎵</span> TikTok Shop
                     <span className="beta-tag-new">HOT</span>
@@ -150,10 +142,15 @@ const Dashboard = ({ user }) => {
 
             {/* Input Conversion Box */}
             <div className="converter-box">
-                <label className="converter-input-label">Dán link sản phẩm muốn mua vào đây:</label>
+                <label htmlFor="product-url" className="converter-input-label">Dán link sản phẩm</label>
                 <div className="input-wrapper">
                     <ClipboardIcon />
                     <input
+                        id="product-url"
+                        maxLength={4096}
+                        inputMode="url"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         type="text"
                         placeholder={
                             activeTab === "shopee"
@@ -166,7 +163,7 @@ const Dashboard = ({ user }) => {
                         onChange={(e) => setLinkInput(e.target.value)}
                     />
                     {linkInput && (
-                        <button className="clear-btn" onClick={() => setLinkInput('')}>✕</button>
+                        <button aria-label="Xóa link" className="clear-btn" onClick={() => setLinkInput('')}>✕</button>
                     )}
                     <button
                         className={`btn-convert ${isConverting ? 'loading' : ''}`}

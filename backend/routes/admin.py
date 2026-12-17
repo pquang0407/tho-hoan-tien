@@ -7,7 +7,8 @@ import openpyxl
 from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from collections import defaultdict
-from pydantic import BaseModel
+from typing import Literal
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, Request, HTTPException, UploadFile, File
 from firebase_admin import auth as firebase_auth
 from firebase_admin import firestore
@@ -22,8 +23,8 @@ from utils.tracking import get_user_tracking_code, build_tracking_code_lookup_ma
 router = APIRouter()
 
 class WithdrawalUpdate(BaseModel):
-    request_id: str
-    status: str
+    request_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
+    status: Literal["approved", "rejected"]
 
 # Khởi tạo bộ nhớ đệm cho báo cáo Admin
 ADMIN_REPORTS_CACHE = {
@@ -329,14 +330,16 @@ def update_withdrawal(request: Request, body: WithdrawalUpdate):
     verify_admin(request)
     doc_ref = db.collection("withdrawals").document(body.request_id)
     
-    if not doc_ref.get().exists:
-        raise HTTPException(status_code=404, detail="Không tìm thấy yêu cầu rút tiền này")
-        
-    doc_ref.update({
-        "status": body.status,
-        "updated_at": datetime.now()
-    })
-    
+    @firestore.transactional
+    def decide(transaction):
+        snapshot = doc_ref.get(transaction=transaction)
+        if not snapshot.exists:
+            raise HTTPException(404, "Không tìm thấy yêu cầu rút tiền.")
+        if snapshot.to_dict().get("status") != "pending":
+            raise HTTPException(409, "Yêu cầu đã được xử lý.")
+        transaction.update(doc_ref, {"status": body.status, "updated_at": firestore.SERVER_TIMESTAMP})
+
+    decide(db.transaction())
     # Xóa toàn bộ cache để cập nhật lại số liệu mới cho cả admin và user
     invalidate_all_caches()
     return {"success": True, "message": "Cập nhật trạng thái thành công"}
@@ -475,8 +478,6 @@ def get_registered_users(request: Request):
         email = u.get("email", "").strip().lower()
         if email:
             registered_emails.add(email)
-            registered_emails.add(email.replace("-", "_"))
-            registered_emails.add(email.replace("_", "-"))
         
     # 2. Lấy toàn bộ đơn hàng để tính toán hoa hồng chéo (gộp theo email)
     orders_docs = db.collection("orders").stream()
@@ -552,15 +553,8 @@ def get_registered_users(request: Request):
         print(f"Error streaming recent conversions for users: {e}")
 
     # Bổ sung các ví ảo Zalo Bot chưa nằm trong collection "users"
-    added_virtual_emails = set()
     for act_email in all_activity_emails:
         if act_email not in registered_emails:
-            # Kiểm tra tránh trùng lặp giữa 2 dạng - và _ của chính ví ảo đó
-            canonical_key = act_email.replace("-", "_")
-            if canonical_key in added_virtual_emails:
-                continue
-            added_virtual_emails.add(canonical_key)
-            
             name_part = act_email.split("@")[0]
             display_name = name_part
             if name_part.startswith("zalo_") or name_part.startswith("zalo-"):
@@ -574,10 +568,8 @@ def get_registered_users(request: Request):
                 "provider": "Zalo Bot"
             })
             registered_emails.add(act_email)
-            registered_emails.add(act_email.replace("-", "_"))
-            registered_emails.add(act_email.replace("_", "-"))
 
-    # 4. Gom dữ liệu trả về và gộp hoa hồng theo tất cả biến thể email (- và _)
+    # 4. Tổng hợp theo đúng email đã xác minh
     result = []
     processed_result_emails = set()
     
@@ -586,7 +578,7 @@ def get_registered_users(request: Request):
         if not email:
             continue
             
-        canonical_key = email.lower().replace("-", "_")
+        canonical_key = email.lower()
         if canonical_key in processed_result_emails:
             continue
         processed_result_emails.add(canonical_key)
@@ -603,14 +595,10 @@ def get_registered_users(request: Request):
             else:
                 created_time = str(created_at_ms)
                 
-        # Tính toán khả dụng gộp tất cả biến thể email (- , _ , domain)
-        from routes.user import get_email_variants
-        variants = get_email_variants(email)
-        
-        approved = sum(user_approved_cashback.get(v, 0.0) for v in variants)
-        pending = sum(user_pending_cashback.get(v, 0.0) for v in variants)
-        app_withdraw = sum(user_approved_withdraw.get(v, 0.0) for v in variants)
-        pend_withdraw = sum(user_pending_withdraw.get(v, 0.0) for v in variants)
+        approved = user_approved_cashback.get(canonical_key, 0.0)
+        pending = user_pending_cashback.get(canonical_key, 0.0)
+        app_withdraw = user_approved_withdraw.get(canonical_key, 0.0)
+        pend_withdraw = user_pending_withdraw.get(canonical_key, 0.0)
         
         available_balance = max(approved - app_withdraw - pend_withdraw, 0.0)
         

@@ -1,7 +1,29 @@
 import re
 import json
 import requests
-from urllib.parse import urlparse, urlunparse, parse_qs, unquote
+from fastapi import HTTPException
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qs, unquote
+
+
+MARKET_DOMAINS = {
+    "shopee": ("shopee.vn", "shope.ee", "shp.ee"),
+    "lazada": ("lazada.vn",),
+    "tiktok": ("tiktok.com", "tiktokshop.com"),
+}
+
+
+def validate_product_url(url, platform):
+    try:
+        parts = urlparse(url)
+        host = parts.netloc.lower()
+        if (parts.scheme == "https" and len(url) <= 4096
+                and not re.search(r"""[\x00-\x20\\<>"'\x7f]""", url)
+                and re.fullmatch(r"[a-z0-9.-]+", host)
+                and any(host == d or host.endswith("." + d) for d in MARKET_DOMAINS[platform])):
+            return url
+    except ValueError:
+        pass
+    raise HTTPException(400, "Vui lòng dùng link HTTPS đúng sàn đã chọn.")
 
 
 def _resolve_single_shopee_short_url(short_url: str) -> str:
@@ -11,9 +33,9 @@ def _resolve_single_shopee_short_url(short_url: str) -> str:
     }
     curr = short_url
     for _ in range(5):
-        resp = requests.get(curr, headers=headers, allow_redirects=False, timeout=5)
+        resp = requests.get(validate_product_url(curr, "shopee"), headers=headers, allow_redirects=False, timeout=5)
         if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
-            curr = resp.headers["Location"]
+            curr = validate_product_url(urljoin(curr, resp.headers["Location"]), "shopee")
             if "shopee.vn" in curr and "s.shopee.vn" not in curr:
                 return curr
             if "error_page" in curr:
@@ -21,7 +43,7 @@ def _resolve_single_shopee_short_url(short_url: str) -> str:
         elif resp.status_code == 200:
             m_http = re.search(r'httpUrl:\s*"([^"]+)"', resp.text or "")
             if m_http:
-                return json.loads(f'"{m_http.group(1)}"')
+                return validate_product_url(json.loads(f'"{m_http.group(1)}"'), "shopee")
             break
         else:
             break
@@ -67,7 +89,7 @@ def clean_shopee_url(url: str) -> str:
         if "origin_link=" in url:
             query = parse_qs(parsed.query)
             if "origin_link" in query:
-                url = unquote(query["origin_link"][0])
+                url = validate_product_url(unquote(query["origin_link"][0]), "shopee")
                 parsed = urlparse(url)
                 netloc = parsed.netloc.lower()
 
@@ -91,11 +113,15 @@ def clean_shopee_url(url: str) -> str:
                             break
 
                 url = resolved
+            except HTTPException:
+                raise
             except Exception as e:
                 print(f"Failed to expand Shopee short link {url}: {e}")
 
         # 2. Chuẩn hóa về https://shopee.vn/product/{shop_id}/{item_id}
         return normalize_shopee_product_url(url)
+    except HTTPException:
+        raise
     except Exception:
         pass
     return url
@@ -114,7 +140,14 @@ def clean_lazada_url(url: str) -> str:
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8",
                     "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
                 }
-                response = requests.get(url, headers=headers, timeout=10)
+                for _ in range(5):
+                    validate_product_url(url, "lazada")
+                    response = requests.get(url, headers=headers, timeout=5, allow_redirects=False)
+                    if not response.is_redirect:
+                        break
+                    url = validate_product_url(urljoin(url, response.headers["Location"]), "lazada")
+                else:
+                    raise HTTPException(400, "Link chuyển hướng quá nhiều lần.")
 
                 # Tìm trong thẻ <link rel="origin" href="...">
                 match = re.search(r'<link\s+rel=["\']origin["\']\s+href=["\'](https://www.lazada.vn/products/[^"\']+)["\']', response.text)
@@ -133,12 +166,16 @@ def clean_lazada_url(url: str) -> str:
 
                 parsed = urlparse(url)
                 netloc = parsed.netloc.lower()
+            except HTTPException:
+                raise
             except Exception as e:
                 print(f"Failed to expand Lazada short link {url}: {e}")
 
         # 2. Làm sạch các tham số theo dõi (exlaz, tracking...) giữ lại URL sản phẩm tinh khiết
         if "lazada.vn" in netloc:
             return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    except HTTPException:
+        raise
     except Exception:
         pass
     return url

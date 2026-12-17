@@ -10,6 +10,8 @@ const ArrowUpRightIcon = () => (
 );
 
 const Wallet = ({ user }) => {
+    const [loadError, setLoadError] = useState("");
+    const [sending, setSending] = useState(false);
     const [balance, setBalance] = useState(0);
     const [pending, setPending] = useState(0);
     const [withdrawn, setWithdrawn] = useState(0);
@@ -28,12 +30,16 @@ const Wallet = ({ user }) => {
     const fetchWallet = async () => {
         const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
         try {
-            const res = await fetch(`${API}/api/user/wallet?email=${user.email}`);
+            const res = await fetch(`${API}/api/user/wallet`, {
+                headers: { Authorization: `Bearer ${await user.getIdToken()}` }
+            });
             const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || "Vui lòng thử lại sau.");
             setBalance(data.balance || 0);
             setPending(data.pending || 0);
             setWithdrawn(data.withdrawn || 0);
         } catch (err) {
+            setLoadError(err.message);
             console.error("Lỗi ví:", err);
         }
     };
@@ -41,12 +47,16 @@ const Wallet = ({ user }) => {
     const fetchHistory = async () => {
         const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
         try {
-            const res = await fetch(`${API}/api/user/withdrawals/history?email=${user.email}`);
+            const res = await fetch(`${API}/api/user/withdrawals/history`, {
+                headers: { Authorization: `Bearer ${await user.getIdToken()}` }
+            });
             const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || "Vui lòng thử lại sau.");
             if (data.success) {
                 setWithdrawHistory(data.data || []);
             }
         } catch (err) {
+            setLoadError(err.message);
             console.error("Lỗi lịch sử rút:", err);
         }
     };
@@ -59,8 +69,9 @@ const Wallet = ({ user }) => {
     }, [user]);
 
     const handleWithdraw = async () => {
-        const val = parseFloat(amount);
-        if (!amount || isNaN(val)) return alert("Vui lòng nhập số Cà Rốt hợp lệ!");
+        if (sending) return;
+        const val = Number(amount);
+        if (!amount || !Number.isSafeInteger(val)) return alert("Vui lòng nhập số Cà Rốt hợp lệ!");
         if (val < 30000) return alert("Số Cà Rốt quy đổi tối thiểu là 30.000 Cà Rốt");
         if (val > balance) return alert("Số dư Cà Rốt khả dụng không đủ. Vui lòng đợi các đơn hàng chờ duyệt được hoàn tất.");
         if (!bankName || !accountNumber || !accountHolder) return alert("Vui lòng điền đầy đủ thông tin nhận quà");
@@ -68,7 +79,7 @@ const Wallet = ({ user }) => {
         const isConfirm = window.confirm(`Bạn có chắc chắn muốn quy đổi ${val.toLocaleString("vi-VN")} Cà Rốt sang voucher/quà nhận qua ${bankName} không?`);
         if (!isConfirm) return;
 
-        alert("Yêu cầu quy đổi đang được xử lý, Thỏ đang chuẩn bị quà cho bạn 🐰🥕");
+        setSending(true);
 
         const fullBankInfo = `${bankName} - STK/SĐT: ${accountNumber} - Người nhận: ${accountHolder}`;
         const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
@@ -76,11 +87,12 @@ const Wallet = ({ user }) => {
         try {
             const res = await fetch(`${API}/api/withdrawals`, {
                 method: "POST",
-                headers: { 'Content-Type': 'application/json' },
+                headers: { Authorization: `Bearer ${await user.getIdToken()}`, 'Content-Type': 'application/json' },
                 body: JSON.stringify({ user_email: user.email, amount: val, bank_info: fullBankInfo })
             });
 
             if (res.ok) {
+                alert("Đã gửi yêu cầu quy đổi.");
                 setAmount("");
                 setAccountNumber("");
                 setAccountHolder("");
@@ -93,6 +105,8 @@ const Wallet = ({ user }) => {
         } catch (error) {
             console.error(error);
             alert("Có lỗi xảy ra khi gửi yêu cầu.");
+        } finally {
+            setSending(false);
         }
     };
 
@@ -100,7 +114,8 @@ const Wallet = ({ user }) => {
 
     return (
         <div className="wallet-page fade-in">
-            <h1 className="page-title">🎁 Ví Cà Rốt & Quà Tặng Tích Lũy</h1>
+            <h1 className="page-title">Ví Cà Rốt</h1>
+            {loadError && <p role="alert">{loadError}</p>}
 
             {/* Stats Row Bento Card Container */}
             <div className="wallet-stats-grid">
@@ -142,7 +157,7 @@ const Wallet = ({ user }) => {
                             <label className="input-label-styled">Số Cà Rốt quy đổi</label>
                             <input 
                                 type="number" 
-                                placeholder="Số Cà Rốt (Tối thiểu 30.000 Cà Rốt)" 
+                                placeholder="Tối thiểu 30.000"
                                 value={amount} 
                                 onChange={(e) => setAmount(e.target.value)} 
                                 className="styled-input-field"
@@ -161,6 +176,7 @@ const Wallet = ({ user }) => {
                             <label className="input-label-styled">Số tài khoản / SĐT nhận quà</label>
                             <input 
                                 type="text" 
+                                inputMode="numeric"
                                 placeholder="Nhập số tài khoản / SĐT" 
                                 value={accountNumber} 
                                 onChange={(e) => setAccountNumber(e.target.value)} 
@@ -178,7 +194,7 @@ const Wallet = ({ user }) => {
                             />
                         </div>
                     </div>
-                    <button className="btn-bubbly-primary full-width-btn" onClick={handleWithdraw}>
+                    <button className="btn-bubbly-primary full-width-btn" disabled={sending} onClick={handleWithdraw}>
                         <ArrowUpRightIcon />
                         <span>Gửi yêu cầu quy đổi quà</span>
                     </button>
@@ -201,10 +217,10 @@ const Wallet = ({ user }) => {
                         <tbody>
                             {withdrawHistory.map((w, i) => (
                                 <tr key={i} className="history-table-row">
-                                    <td className="time-col">{w.date}</td>
-                                    <td className="amount-col">{w.amount.toLocaleString("vi-VN")} 🥕</td>
-                                    <td className="bank-col">{w.bank}</td>
-                                    <td>
+                                    <td data-label="Thời gian" className="time-col">{w.date}</td>
+                                    <td data-label="Số Cà Rốt đổi" className="amount-col">{w.amount.toLocaleString("vi-VN")} 🥕</td>
+                                    <td data-label="Phương thức nhận" className="bank-col">{w.bank}</td>
+                                    <td data-label="Trạng thái">
                                         <span className={`status-badge ${w.status === 'pending' ? 'waiting' : w.status === 'approved' ? 'approved' : 'rejected'}`}>
                                             <span className="badge-glow-dot"></span>
                                             {w.status === "pending" && "Đang xử lý"}
@@ -214,7 +230,7 @@ const Wallet = ({ user }) => {
                                     </td>
                                 </tr>
                             ))}
-                            {withdrawHistory.length === 0 && (
+                            {withdrawHistory.length === 0 && !loadError && (
                                 <tr>
                                     <td colSpan="4" className="empty-history-cell">
                                         <div className="empty-history-view">

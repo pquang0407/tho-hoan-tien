@@ -8,6 +8,7 @@ from urllib.parse import urlparse, parse_qs, quote, unquote
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from config.database import db
+from config.limiter import limiter
 from config.settings import SHOPEE_AFFILIATE_ID
 from utils.tracking import generate_dynamic_sub_id
 from utils.url_cleaner import normalize_shopee_product_url
@@ -366,7 +367,7 @@ def build_human_gate_html(code: str, record: dict) -> str:
     """
     title = html.escape(record.get("product_name") or "Đang mở trang sản phẩm...")
     image = html.escape(record.get("product_image") or "https://cdn-icons-png.flaticon.com/512/5968/5968953.png")
-    escaped_code = json.dumps(code)
+    escaped_code = json.dumps(code).replace("<", "\\u003c")
 
     return f"""<!DOCTYPE html>
 <html lang="vi" prefix="og: http://ogp.me/ns#">
@@ -483,8 +484,8 @@ def build_shopee_deeplink_html(http_url: str, deep_link_url: str, evoke_method: 
     Trang mở trực tiếp App Shopee bằng deepLinkUrl (shopeevn://reactPath?...) với uls_trackid sạch (Kênh: Khác),
     không đi qua s.shopee.vn trên WebView của Zalo/Facebook.
     """
-    escaped_http = json.dumps(http_url)
-    escaped_deep = json.dumps(deep_link_url)
+    escaped_http = json.dumps(http_url).replace("<", "\\u003c")
+    escaped_deep = json.dumps(deep_link_url).replace("<", "\\u003c")
 
     return f"""<!DOCTYPE html>
 <html lang="vi">
@@ -632,7 +633,9 @@ def build_shopee_deeplink_html(http_url: str, deep_link_url: str, evoke_method: 
 
 
 def build_no_referrer_html(target_url: str) -> str:
-    escaped_url = json.dumps(target_url)
+    if not target_url.lower().startswith(("https://", "http://")):
+        raise HTTPException(400, "Invalid destination")
+    escaped_url = json.dumps(target_url).replace("<", "\\u003c")
     return f"""<!DOCTYPE html>
 <html lang="vi">
 <head>
@@ -697,7 +700,10 @@ def build_no_referrer_html(target_url: str) -> str:
 @router.api_route("/thohoantien-sp/{code}", methods=["GET", "HEAD"])
 @router.api_route("/thohoantien-tik/{code}", methods=["GET", "HEAD"])
 @router.api_route("/thohoantien-laz/{code}", methods=["GET", "HEAD"])
+@limiter.shared_limit("60/minute", scope="redirect")
 def redirect_short_url(code: str, request: Request, c: str = "", n: str = ""):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code) or len(c) > 128:
+        raise HTTPException(400, "Invalid link")
     record = get_short_url_record(code)
     if not record or not record.get("long_url"):
         raise HTTPException(status_code=404, detail="Đường liên kết không tồn tại hoặc đã hết hạn.")
@@ -724,7 +730,10 @@ def redirect_short_url(code: str, request: Request, c: str = "", n: str = ""):
 @router.get("/thohoantien-sp/go/{code}")
 @router.get("/thohoantien-tik/go/{code}")
 @router.get("/thohoantien-laz/go/{code}")
+@limiter.shared_limit("60/minute", scope="redirect")
 def execute_dynamic_redirect(code: str, request: Request, c: str = "", n: str = ""):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code) or len(c) > 128:
+        raise HTTPException(400, "Invalid link")
     record = get_short_url_record(code)
     if not record or not record.get("long_url"):
         raise HTTPException(status_code=404, detail="Đường liên kết không tồn tại hoặc đã hết hạn.")

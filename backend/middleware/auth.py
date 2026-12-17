@@ -18,25 +18,26 @@ def get_user_ratios(email: str):
             return 1.0, 0.0, 100
     return user_ratio, admin_ratio, cashback_percent
 
-def verify_admin(request: Request):
-    auth_header = request.headers.get("Authorization")
-    if not auth_header:
-        raise HTTPException(status_code=401, detail="Missing token")
-    token = auth_header.replace("Bearer ", "")
+def verified_email(request: Request, claimed: str = None) -> str:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token or len(token) > 8192:
+        raise HTTPException(401, "Vui lòng đăng nhập lại.")
     try:
-        decoded = firebase_auth.verify_id_token(token)
+        decoded = firebase_auth.verify_id_token(token, check_revoked=True)
     except Exception:
-        raise HTTPException(status_code=401, detail="Invalid token")
-    email = decoded.get("email")
-    if not email:
-        raise HTTPException(status_code=403, detail="Forbidden")
-        
-    email_clean = email.strip().lower()
-    allowed_admins = []
-    for adm in [ADMIN_EMAIL, ADMIN_EMAIL2, ADMIN_EMAIL3, ADMIN_EMAIL4]:
-        if adm:
-            allowed_admins.append(adm.strip().lower())
-            
-    if email_clean not in allowed_admins:
-        raise HTTPException(status_code=403, detail="Forbidden")
-    return decoded
+        raise HTTPException(401, "Phiên đăng nhập không hợp lệ.")
+    email = (decoded.get("email") or "").strip().lower()
+    if not email or decoded.get("email_verified") is not True:
+        raise HTTPException(403, "Vui lòng xác minh email.")
+    if claimed is not None and claimed.strip().lower() != email:
+        raise HTTPException(403, "Tài khoản không khớp.")
+    request.state.identity = decoded
+    return email
+
+
+def verify_admin(request: Request):
+    email = verified_email(request)
+    admins = {a.strip().lower() for a in (ADMIN_EMAIL, ADMIN_EMAIL2, ADMIN_EMAIL3, ADMIN_EMAIL4) if a}
+    if email not in admins:
+        raise HTTPException(403, "Forbidden")
+    return request.state.identity

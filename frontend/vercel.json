@@ -3,27 +3,59 @@
     {
       "source": "/:code",
       "has": [
-        { "type": "host", "value": "(shp|shopee)\\..*" }
+        {
+          "type": "host",
+          "value": "(shp|shopee)\\..*"
+        }
       ],
       "destination": "https://tho-hoan-tien-backend.onrender.com/thohoantien-sp/:code"
     },
     {
       "source": "/:code",
       "has": [
-        { "type": "host", "value": "(tk|tiktok)\\..*" }
+        {
+          "type": "host",
+          "value": "(tk|tiktok)\\..*"
+        }
       ],
       "destination": "https://tho-hoan-tien-backend.onrender.com/thohoantien-tik/:code"
     },
     {
       "source": "/:code",
       "has": [
-        { "type": "host", "value": "(lz|lazada)\\..*" }
+        {
+          "type": "host",
+          "value": "(lz|lazada)\\..*"
+        }
       ],
       "destination": "https://tho-hoan-tien-backend.onrender.com/thohoantien-laz/:code"
     },
     {
       "source": "/(.*)",
       "destination": "/index.html"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "no-referrer"
+        },
+        {
+          "key": "Content-Security-Policy",
+          "value": "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+        },
+        {
+          "key": "Permissions-Policy",
+          "value": "camera=(), microphone=(), geolocation=()"
+        }
+      ]
     }
   ]
 }

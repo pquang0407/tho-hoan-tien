@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import * as XLSX from "xlsx";
 import "../assets/styles/Admin.css";
 
 // Elegant Custom SVG Icons
@@ -343,7 +342,8 @@ const Admin = ({ user }) => {
         }
     };
 
-    const handleExportExcel = () => {
+    const handleExportExcel = async () => {
+        const XLSX = await import("xlsx");
         if (!reportData && usersList.length === 0 && withdrawals.length === 0) {
             alert("Chưa có dữ liệu để xuất file!");
             return;

@@ -15,6 +15,7 @@ import PrivacyPolicy from "./pages/PrivacyPolicy";
 import DashboardLayout from "./components/DashboardLayout";
 
 import "./index.css";
+import "./assets/styles/Mobile.css";
 
 function App() {
   const [user, setUser] = useState(null);

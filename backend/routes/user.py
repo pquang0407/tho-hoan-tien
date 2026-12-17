@@ -6,14 +6,15 @@ import hmac
 import requests
 from datetime import datetime
 from collections import defaultdict
-from pydantic import BaseModel
+from typing import Literal
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, Request, HTTPException
 from firebase_admin import firestore
 from urllib.parse import quote
 import re
 
 from config.database import db
-from config.limiter import limiter
+from config.limiter import limiter, check_account_limit
 from config.settings import (
     BASE_DOMAIN,
     SHOPEE_AFFILIATE_ID,
@@ -26,9 +27,9 @@ from config.settings import (
     ADDLIVETAG_API_KEY
 )
 from routes.redirect import SHORT_URL_CACHE
-from middleware.auth import get_user_ratios
+from middleware.auth import get_user_ratios, verified_email
 from utils.shortener import generate_short_code
-from utils.url_cleaner import clean_shopee_url, clean_lazada_url
+from utils.url_cleaner import validate_product_url, clean_shopee_url, clean_lazada_url
 from utils.tracking import save_tracking_code_mapping, generate_dynamic_sub_id
 
 # Thông tin cấu hình Lazada Affiliate API chính thức
@@ -52,31 +53,14 @@ def generate_lazada_sign(api_path: str, params: dict, app_secret: str) -> str:
 router = APIRouter()
 
 class LinkRequest(BaseModel):
-    user_email: str
-    original_url: str
-    platform: str
+    user_email: str = Field(max_length=320)
+    original_url: str = Field(min_length=1, max_length=4096)
+    platform: Literal["shopee", "lazada", "tiktok"]
 
 class WithdrawalRequest(BaseModel):
-    user_email: str
-    amount: float
-    bank_info: str
-
-def get_email_variants(email: str) -> list:
-    if not email:
-        return []
-    e_clean = email.strip().lower()
-    variants = set([e_clean])
-    if "@" in e_clean:
-        username, domain = e_clean.split("@", 1)
-        u_vars = [username, username.replace("-", "_"), username.replace("_", "-")]
-        d_vars = [domain, domain.replace("-", "."), domain.replace(".", "-"), domain.replace("_", ".")]
-        for u in u_vars:
-            for d in d_vars:
-                variants.add(f"{u}@{d}")
-    else:
-        variants.add(e_clean.replace("-", "_"))
-        variants.add(e_clean.replace("_", "-"))
-    return list(variants)
+    user_email: str = Field(max_length=320)
+    amount: int = Field(strict=True, ge=30000, le=10**12)
+    bank_info: str = Field(min_length=6, max_length=512)
 
 USER_WALLETS_CACHE = {}
 USER_HISTORY_CACHE = {}
@@ -84,19 +68,25 @@ USER_WITHDRAWALS_HISTORY_CACHE = {}
 
 @router.get("/api/user/wallet")
 @limiter.limit("30/minute")
-def get_user_wallet(email: str, request: Request):
+def get_user_wallet(request: Request, email: str = None):
     import time
     now = time.time()
-    email_clean = email.strip().lower() if email else ""
+    email_clean = email = verified_email(request, email)
     if email_clean in USER_WALLETS_CACHE:
         cached = USER_WALLETS_CACHE[email_clean]
         if now - cached["last_updated"] < 180:
             return cached["data"]
 
-    variants = get_email_variants(email)
+    res_data = calculate_wallet(email)
+    if email_clean:
+        USER_WALLETS_CACHE[email_clean] = {"data": res_data, "last_updated": now}
+    return res_data
+
+def calculate_wallet(email, transaction=None):
+    variants = [email]
     orders = db.collection("orders") \
         .where("utm_source", "in", variants) \
-        .stream()
+        .stream(transaction=transaction)
 
     total_approved = 0
     total_pending = 0
@@ -117,7 +107,7 @@ def get_user_wallet(email: str, request: Request):
         for d in db.collection("withdrawals")
         .where("user_email", "in", variants)
         .where("status", "==", "approved")
-        .stream()
+        .stream(transaction=transaction)
     )
 
     pending_withdraw = sum(
@@ -125,7 +115,7 @@ def get_user_wallet(email: str, request: Request):
         for d in db.collection("withdrawals")
         .where("user_email", "in", variants)
         .where("status", "==", "pending")
-        .stream()
+        .stream(transaction=transaction)
     )
 
     available = max(
@@ -138,13 +128,13 @@ def get_user_wallet(email: str, request: Request):
         "pending": round(total_pending),
         "withdrawn": round(approved_withdraw)
     }
-    if email_clean:
-        USER_WALLETS_CACHE[email_clean] = {"data": res_data, "last_updated": now}
     return res_data
 
 @router.post("/api/convert")
-@limiter.limit("30/minute") 
-async def convert_link(request: Request, body: LinkRequest):
+@limiter.limit("12/minute")
+def convert_link(request: Request, body: LinkRequest):
+    body.user_email = verified_email(request, body.user_email)
+    check_account_limit("convert", body.user_email)
     headers = {
         "Authorization": f"Token {AT_API_KEY}",
         "Content-Type": "application/json",
@@ -157,6 +147,7 @@ async def convert_link(request: Request, body: LinkRequest):
     raw_text = body.original_url
     url_match = re.search(r'(https?://[^\s|]+)', raw_text)
     original_url = url_match.group(1) if url_match else raw_text.strip()
+    validate_product_url(original_url, body.platform)
     
     # Loại bỏ URL khỏi văn bản trước khi tìm giá và tiêu đề để tránh khớp nhầm các ký tự/mã số trong URL (ví dụ .4.29d...)
     clean_text = raw_text.replace(original_url, "").strip()
@@ -227,7 +218,7 @@ async def convert_link(request: Request, body: LinkRequest):
             "product_image": product_image,
             "created_at": firestore.SERVER_TIMESTAMP
         }
-        db.collection("short_urls").document(short_code).set(short_doc_data)
+        db.collection("short_urls").document(short_code).create(short_doc_data)
         SHORT_URL_CACHE[short_code] = short_doc_data
         short_link = f"https://tk.{BASE_DOMAIN}/{short_code}"
         
@@ -252,6 +243,7 @@ async def convert_link(request: Request, body: LinkRequest):
         commission = 0.0
 
         cleaned_url = clean_shopee_url(original_url)
+        validate_product_url(cleaned_url, body.platform)
         if "error_page" in cleaned_url or "shopee.vn" not in cleaned_url.lower():
             raise HTTPException(
                 status_code=400,
@@ -308,7 +300,7 @@ async def convert_link(request: Request, body: LinkRequest):
             "product_image": product_image,
             "created_at": firestore.SERVER_TIMESTAMP
         }
-        db.collection("short_urls").document(short_code).set(short_doc_data)
+        db.collection("short_urls").document(short_code).create(short_doc_data)
         SHORT_URL_CACHE[short_code] = short_doc_data
         short_link = f"https://shp.{BASE_DOMAIN}/{short_code}"
 
@@ -324,6 +316,7 @@ async def convert_link(request: Request, body: LinkRequest):
             )
         # 1. Giải mã link rút gọn Lazada nếu có
         cleaned_url = clean_lazada_url(original_url)
+        validate_product_url(cleaned_url, body.platform)
 
         # 2. Gọi API chính thức Lazada /marketing/getlink để tạo link affiliate và lấy productId
         base_url = "https://api.lazada.vn/rest"
@@ -373,7 +366,7 @@ async def convert_link(request: Request, body: LinkRequest):
         except HTTPException as he:
             raise he
         except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Lỗi hệ thống khi gọi API Lazada: {str(e)}")
+            raise HTTPException(status_code=500, detail="Không thể kết nối Lazada.")
 
         # 3. Tạo short code và định dạng link theo subdomain của bạn
         short_code = generate_short_code()
@@ -385,7 +378,7 @@ async def convert_link(request: Request, body: LinkRequest):
             "product_name": product_name,
             "created_at": firestore.SERVER_TIMESTAMP
         }
-        db.collection("short_urls").document(short_code).set(short_doc_data)
+        db.collection("short_urls").document(short_code).create(short_doc_data)
         SHORT_URL_CACHE[short_code] = short_doc_data
         short_link = f"https://lz.{BASE_DOMAIN}/{short_code}"
 
@@ -477,51 +470,52 @@ async def convert_link(request: Request, body: LinkRequest):
     }
 
 @router.post("/api/withdrawals")
-@limiter.limit("30/minute") 
-async def create_withdrawal(request: Request, body: WithdrawalRequest):
-    wallet = get_user_wallet(body.user_email, request)
-    variants = get_email_variants(body.user_email)
-    
-    pending_request = db.collection("withdrawals")\
-        .where("user_email", "in", variants)\
-        .where("status", "==", "pending")\
-        .stream()
-    
-    pending_amount = sum(w.to_dict()["amount"] for w in pending_request)
-    
-    if body.amount > wallet["balance"] - pending_amount:
-        raise HTTPException(status_code=400, detail="Số dư khả dụng không đủ.")
-        
-    if body.amount < 30000:
-        raise HTTPException(status_code=400, detail="Rút tối thiểu 30.000đ")
-        
-    db.collection("withdrawals").add({
-        "user_email": body.user_email,
-        "amount": body.amount,
-        "bank_info": body.bank_info,
-        "status": "pending",
-        "balance_at_request": wallet["balance"],
-        "created_at": firestore.SERVER_TIMESTAMP
-    })
+@limiter.limit("3/minute")
+def create_withdrawal(request: Request, body: WithdrawalRequest):
+    email = verified_email(request, body.user_email)
+    check_account_limit("withdraw", email)
+    if len(body.bank_info.strip()) < 6:
+        raise HTTPException(400, "Thông tin ngân hàng không hợp lệ.")
+    lock = db.collection("wallet_versions").document(hashlib.sha256(email.encode()).hexdigest())
+    withdrawal = db.collection("withdrawals").document()
 
-    # Xóa cache ví của người dùng để cập nhật ngay
-    email_clean = body.user_email.strip().lower() if body.user_email else ""
-    USER_WALLETS_CACHE.pop(email_clean, None)
-    USER_HISTORY_CACHE.pop(email_clean, None)
+    @firestore.transactional
+    def reserve(transaction):
+        # Concurrent requests must conflict even when the pending query is empty.
+        lock.get(transaction=transaction)
+        wallet = calculate_wallet(email, transaction)
+        if body.amount > wallet["balance"]:
+            raise HTTPException(400, "Số dư khả dụng không đủ.")
+        transaction.set(lock, {"last_request": withdrawal.id})
+        transaction.create(withdrawal, {
+            "user_email": email,
+            "amount": body.amount,
+            "bank_info": body.bank_info.strip(),
+            "status": "pending",
+            "balance_at_request": wallet["balance"],
+            "created_at": firestore.SERVER_TIMESTAMP
+        })
+
+    reserve(db.transaction())
+    USER_WALLETS_CACHE.pop(email, None)
+    USER_WITHDRAWALS_HISTORY_CACHE.pop(email, None)
+    from routes.admin import ADMIN_WITHDRAWALS_CACHE, ADMIN_USERS_CACHE
+    ADMIN_WITHDRAWALS_CACHE["last_updated"] = 0
+    ADMIN_USERS_CACHE["last_updated"] = 0
     return {"success": True, "message": "Yêu cầu rút tiền đã được gửi thành công!"}
 
 @router.get("/api/user/withdrawals/history")
 @limiter.limit("30/minute")
-def get_user_withdrawals_history(email: str, request: Request):
+def get_user_withdrawals_history(request: Request, email: str = None):
     import time
     now = time.time()
-    email_clean = email.strip().lower() if email else ""
+    email_clean = email = verified_email(request, email)
     if email_clean in USER_WITHDRAWALS_HISTORY_CACHE:
         cached = USER_WITHDRAWALS_HISTORY_CACHE[email_clean]
         if now - cached["last_updated"] < 180:
             return cached["data"]
 
-    variants = get_email_variants(email)
+    variants = [email]
     docs = db.collection("withdrawals").where("user_email", "in", variants).stream()
     
     result = []
@@ -562,16 +556,16 @@ def get_user_withdrawals_history(email: str, request: Request):
 
 @router.get("/api/user/history")
 @limiter.limit("30/minute")
-def get_user_history(email: str, request: Request):
+def get_user_history(request: Request, email: str = None):
     import time
     now = time.time()
-    email_clean = email.strip().lower() if email else ""
+    email_clean = email = verified_email(request, email)
     if email_clean in USER_HISTORY_CACHE:
         cached = USER_HISTORY_CACHE[email_clean]
         if now - cached["last_updated"] < 180:
             return cached["data"]
 
-    variants = get_email_variants(email)
+    variants = [email]
     orders = db.collection("orders")\
         .where("utm_source", "in", variants)\
         .stream()
@@ -608,7 +602,8 @@ LEADERBOARD_CACHE = {
 }
 
 @router.get("/api/leaderboard")
-def leaderboard():
+@limiter.limit("20/minute")
+def leaderboard(request: Request):
     import time
     global LEADERBOARD_CACHE
     now = time.time()
@@ -640,7 +635,7 @@ def leaderboard():
     for email, total in sorted_emails:
         user_doc = db.collection("users").document(email).get()
         avatar = ""
-        name = email.split("@")[0]
+        name = email[:1].upper() + "***"
 
         if user_doc.exists:
             user_data = user_doc.to_dict()
@@ -649,7 +644,6 @@ def leaderboard():
                 name = user_data["displayName"]
 
         result.append({
-            "email": email,
             "name": name,
             "avatar": avatar,
             "cashback": round(total)
