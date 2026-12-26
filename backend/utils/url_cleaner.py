@@ -2,13 +2,23 @@ import re
 import json
 import requests
 from fastapi import HTTPException
-from urllib.parse import urljoin, urlparse, urlunparse, parse_qs, unquote
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qs, parse_qsl, urlencode, unquote
 
 
 MARKET_DOMAINS = {
     "shopee": ("shopee.vn", "shope.ee", "shp.ee"),
     "lazada": ("lazada.vn",),
     "tiktok": ("tiktok.com", "tiktokshop.com"),
+}
+
+# Các tham số tracking/affiliate cần loại bỏ trên link Shopee không phải sản phẩm (/search, /voucher, /m/...)
+# Trong khi GIỮ NGUYÊN các tham số chức năng (evcode, promotionId, signature, preSource, keyword, collectionId...)
+_SHOPEE_TRACKING_PARAM_PREFIXES = ("utm_", "af_", "sub_id")
+_SHOPEE_TRACKING_PARAMS = {
+    "mmp_pid", "uls_trackid", "gads_t_sig", "exp_group", "sm", "affiliate_id",
+    "sp_atk", "xptdk", "channel_type", "content_source", "content_type",
+    "__mobile__", "credential_token", "pid", "c", "fbclid", "gclid", "deep_and_web",
+    "smtt", "is_from_login",
 }
 
 
@@ -76,7 +86,14 @@ def normalize_shopee_product_url(url: str) -> str:
         return f"https://shopee.vn/{m_shop.group(1)}/{m_shop.group(2)}"
 
     if "shopee.vn" in parsed.netloc.lower():
-        return urlunparse((parsed.scheme or "https", parsed.netloc, path, "", "", ""))
+        kept_params = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+            if k.lower() not in _SHOPEE_TRACKING_PARAMS
+            and not any(k.lower().startswith(p) for p in _SHOPEE_TRACKING_PARAM_PREFIXES)
+        ]
+        clean_query = urlencode(kept_params, doseq=True)
+        return urlunparse((parsed.scheme or "https", parsed.netloc, path, "", clean_query, ""))
     return url
 
 

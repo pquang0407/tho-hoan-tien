@@ -15,7 +15,7 @@ with patch.dict(sys.modules, {"config.database": fake_db}):
     from routes import webhook
     from routes import admin
     from routes import user
-    from utils.url_cleaner import clean_lazada_url, clean_shopee_url, validate_product_url
+    from utils.url_cleaner import clean_lazada_url, clean_shopee_url, normalize_shopee_product_url, validate_product_url
     from fastapi import HTTPException
 
 
@@ -177,6 +177,19 @@ class SecurityTests(unittest.TestCase):
         validate_product_url("https://shopee.vn/product/1/2", "shopee")
         with self.assertRaises(HTTPException):
             validate_product_url("https://shopee.vn.example.org/", "shopee")
+        # Giữ lại tham số chức năng (evcode, promotionId, signature, preSource) trên link mã giảm giá/search, chỉ lọc tham số tracking
+        voucher_search = normalize_shopee_product_url(
+            "https://shopee.vn/search?evcode=MTcxMkZBMTAwSw%3D%3D&preSource=voucher&mmp_pid=an_123&utm_campaign=xyz"
+        )
+        self.assertIn("evcode=MTcxMkZBMTAwSw%3D%3D", voucher_search)
+        self.assertIn("preSource=voucher", voucher_search)
+        self.assertNotIn("mmp_pid", voucher_search)
+        self.assertNotIn("utm_campaign", voucher_search)
+        # Link sản phẩm vẫn chuẩn hóa về /product/shop/item
+        self.assertEqual(
+            normalize_shopee_product_url("https://shopee.vn/opaanlp/123/456?mmp_pid=an_1"),
+            "https://shopee.vn/product/123/456",
+        )
         for clean, url in [(clean_lazada_url, "https://s.lazada.vn/x"), (clean_shopee_url, "https://s.shopee.vn/x")]:
             with patch.object(requests, "get") as get:
                 get.return_value.status_code = 302
