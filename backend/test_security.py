@@ -24,6 +24,9 @@ class SecurityTests(unittest.TestCase):
         modules = patch.dict(sys.modules, {"routes.user": user, "routes.admin": admin})
         modules.start()
         self.addCleanup(modules.stop)
+        mock_tx = patch.object(webhook.firestore, "transactional", lambda fn: fn)
+        mock_tx.start()
+        self.addCleanup(mock_tx.stop)
         self.client = TestClient(app)
         app.state.limiter.reset()
         self.auth = patch.object(firebase_auth, "verify_id_token")
@@ -116,7 +119,7 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(get.call_args.kwargs["params"]["transaction_id"], "order-1")
             self.assertFalse(get.call_args.kwargs["allow_redirects"])
-            saved = db.collection.return_value.document.return_value.set.call_args.args[0]
+            saved = db.transaction.return_value.create.call_args.args[1]
             self.assertEqual(saved["utm_source"], "owner@example.org")
             self.assertEqual(saved["reward"], 10)
             self.assertEqual(saved["confirmed"], 0)
@@ -145,18 +148,63 @@ class SecurityTests(unittest.TestCase):
                    "commission": 15000, "is_confirmed": 1, "status": 1}
             get.return_value.json.return_value = {"data": [row]}
             previous = MagicMock(id="old")
-            previous.to_dict.return_value = {"utm_source": "test@example.org"}
+            previous.to_dict.return_value = {"utm_source": "test@example.org", "order_id": "abc"}
             db.collection.return_value.where.return_value.stream.return_value = [previous]
             result = self.client.get("/api/postback?transaction_id=42&order_id=abc")
             self.assertEqual(result.status_code, 200)
             db.collection.return_value.document.assert_called_once_with("old")
-            saved = db.collection.return_value.document.return_value.set.call_args.args[0]
+            saved = db.transaction.return_value.update.call_args.args[1]
             self.assertEqual(saved["confirmed"], 1)
             self.assertEqual(saved["reward"], 15000)
             db.reset_mock()
             get.return_value.json.return_value = {"data": [row, dict(row, conversion_id=43)]}
             self.assertEqual(self.client.get("/api/postback?transaction_id=42&order_id=abc").status_code, 503)
             db.collection.assert_called_once_with("postback_review")
+
+    def test_tiktok_pair_replay_and_cancellation(self):
+        with patch.object(webhook, "AT_API_KEY", "test"), patch.object(webhook, "db") as db, \
+                patch.object(webhook.requests, "get") as get:
+            get.return_value.status_code = 200
+            item = dict(merchant="tiktok_cps", transaction_id="789", conversion_id=12,
+                        product_id="456", product_price=3000, commission=0,
+                        utm_source="test@example.org", status=1, is_confirmed=1)
+            bonus = dict(item, conversion_id=11, product_id="456_bonus", product_price=90, commission=58)
+            get.return_value.json.return_value = {"total": 2, "data": [bonus, item]}
+            orders = db.collection.return_value
+            orders.document.return_value.get.return_value.exists = False
+            tx = db.transaction.return_value
+            result = self.client.post("/api/postback", json={
+                "transaction_id": "tiktok_cps_11_789_456_bonus", "reward": 99999})
+            self.assertEqual(result.json()["result"], "created")
+            orders.document.assert_called_once_with("12")
+            saved = tx.create.call_args.args[1]
+            self.assertEqual((saved["product_price"], saved["reward"], saved["confirmed"]), (3090, 58, 1))
+            doc = MagicMock(id="12")
+            doc.to_dict.return_value = saved
+            orders.where.return_value.stream.return_value = [doc]
+            get.return_value.json.return_value["data"].reverse()
+            url = "/api/postback?transaction_id=12&order_id=789"
+            self.assertEqual(self.client.get(url).json()["result"], "unchanged")
+            tx.create.assert_called_once()
+            tx.update.assert_not_called()
+            for line in [item, bonus]:
+                line.update(status=2, is_confirmed=0)
+            self.assertEqual(self.client.get(url).json()["result"], "updated")
+            update = tx.update.call_args.args[1]
+            self.assertEqual((update["confirmed"], update["status"]), (0, 2))
+            self.assertNotIn("created_at", update)
+
+    def test_reject_inconsistent_tiktok_lines(self):
+        item = dict(merchant="tiktok_cps", transaction_id="789", conversion_id=12,
+                    product_id="456", product_price=3000, commission=0,
+                    utm_source="test@example.org", status=0, is_confirmed=0)
+        bonus = dict(item, conversion_id=11, product_id="456_bonus", product_price=90, commission=58)
+        for changes in ({"conversion_id": 12}, {"transaction_id": "321"}, {"product_id": "111_bonus"},
+                        {"utm_source": "other@example.org"}, {"status": 1}, {"commission": "NaN"}):
+            with self.subTest(changes=changes), self.assertRaises(HTTPException):
+                webhook.publisher_order({"data": [item, dict(bonus, **changes)]}, "789", "12")
+        with self.assertRaises(HTTPException):
+            webhook.publisher_order({"total": 3, "data": [item, bonus]}, "789", "12")
 
     def test_ecomobi_review_and_form(self):
         payload = {"transaction_id": "sale-1", "sub1": "test@example.org", "payout": "90", "status": "approved"}

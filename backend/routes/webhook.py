@@ -47,28 +47,67 @@ def verified_access_trade(order_id, conversion_id):
         raise HTTPException(503, "Publisher API unavailable")
     if not isinstance(result, dict) or result.get("success") is False or not isinstance(result.get("data"), list):
         raise HTTPException(503, "Invalid publisher response")
-    # AT names the merchant order transaction_id and the postback ID conversion_id.
-    matches = [row for row in result["data"] if isinstance(row, dict)
-               and str(row.get("transaction_id")) == order_id
-               and str(row.get("conversion_id")) == conversion_id]
-    # This app keeps one wallet entry per order. Never replace a whole order
-    # with one item when the report contains multiple conversion lines.
-    if len(matches) != 1 or len(result["data"]) != 1 or str(result.get("total", 1)) != "1":
-        raise HTTPException(503, "Chưa đối soát được giao dịch. Vui lòng gửi lại.")
-    row = matches[0]
-    email = str(row.get("utm_source") or row.get("_utm_source") or "").strip().lower()
-    status = str(row.get("status"))
-    confirmed = str(row.get("is_confirmed"))
-    if (not email or status not in ("0", "1", "2") or confirmed not in ("0", "1")
-            or row.get("commission") in ("", None)):
+    return publisher_order(result, order_id, conversion_id)
+
+
+def publisher_order(result, order_id, conversion_id):
+    """Combine a complete TikTok item/bonus pair, independent of callback order."""
+    rows = result["data"]
+    if (len(rows) not in (1, 2) or str(result.get("total", len(rows))) != str(len(rows))
+            or any(not isinstance(r, dict) or str(r.get("transaction_id")) != order_id for r in rows)):
+        raise HTTPException(503, "Chưa đủ dữ liệu đơn hàng.")
+    ids = {str(r.get("conversion_id")) for r in rows}
+    if len(ids) != len(rows) or conversion_id not in ids or not all(i.isdecimal() for i in ids):
+        raise HTTPException(503, "Không khớp mã chuyển đổi.")
+
+    def owner(r):
+        return str(r.get("utm_source") or r.get("_utm_source") or "").strip().lower()
+
+    def state(r):
+        return str(r.get("status")), str(r.get("is_confirmed"))
+
+    def bonus(r):
+        return (str(r.get("product_id", "")).endswith("_bonus")
+                or r.get("is_brand_bonus") is True or r.get("product_category") == "bonus")
+
+    row = rows[0]
+    if len(rows) == 2:
+        row, extra = sorted(rows, key=bonus)
+        product = str(row.get("product_id") or "")
+        extra_product = str(extra.get("product_id") or "")
+        if (not product or bonus(row) or not bonus(extra)
+                or extra_product not in (product, product + "_bonus")
+                or owner(row) != owner(extra) or state(row) != state(extra)
+                or any("tiktok" not in str(r.get("merchant") or r.get("utm_medium") or "").lower()
+                       for r in rows)):
+            raise HTTPException(503, "Cặp sản phẩm và hoa hồng cần đối soát.")
+    elif bonus(row) and "tiktok" in str(row.get("merchant") or row.get("utm_medium")).lower():
+        raise HTTPException(503, "Thiếu dòng sản phẩm TikTok.")
+
+    email = owner(row)
+    status, confirmed = state(row)
+    if not email or status not in ("0", "1", "2") or confirmed not in ("0", "1"):
         raise HTTPException(503, "Incomplete publisher response")
+
+    def total(field):
+        try:
+            values = [float(r[field]) for r in rows]
+            if any(not math.isfinite(v) or v < 0 or v > 10**15 for v in values):
+                raise ValueError
+            return math.fsum(values)
+        except (TypeError, ValueError, KeyError, OverflowError):
+            raise HTTPException(503, "Invalid publisher amount")
+
+    # Both callbacks must select the same Firestore document even on first delivery.
+    conversion_id = str(row["conversion_id"])
     return {
         "transaction_id": conversion_id, "order_id": order_id,
         "utm_source": email, "utm_medium": row.get("utm_medium", ""),
         "utm_content": row.get("utm_content", ""), "utm_campaign": row.get("utm_campaign", ""),
         "campaign_id": row.get("campaign_id") or row.get("merchant", ""),
         "product_id": row.get("product_id", ""), "quantity": row.get("product_quantity", 1),
-        "product_price": row.get("product_price", 0), "reward": row["commission"],
+        "product_price": total("product_price") if len(rows) > 1 else row.get("product_price", 0),
+        "reward": total("commission"), "conversion_ids": sorted(ids),
         "status": status, "is_confirmed": int(status == "1" and confirmed == "1"),
         "sales_time": row.get("transaction_time", ""),
     }
@@ -118,7 +157,7 @@ async def global_postback(request: Request):
         if not secrets.compare_digest(secret.encode(), supplied.encode()):
             raise HTTPException(403, "Forbidden")
     if not p:
-        return {"success": True, "message": "Ping ok"}
+        return {"success": True, "message": "Ping ok", "tiktok_pairs": True}
     return await run_in_threadpool(process_postback, p, supplied is not None)
 
 
@@ -136,6 +175,12 @@ def process_postback(p, authenticated):
     if not IDENTIFIER.fullmatch(transaction_id) or transaction_id in (".", ".."):
         raise HTTPException(400, "Invalid transaction")
     is_ecomobi = "sub1" in p or "payout" in p
+    composite = re.fullmatch(r"tiktok_cps_([0-9]+)_([0-9]+)_[0-9]+(?:_bonus)?", transaction_id)
+    if composite and not is_ecomobi:
+        if order_id and order_id != composite[2]:
+            raise HTTPException(400, "Mã đơn không khớp.")
+        transaction_id, order_id = composite.groups()
+        authenticated = False  # Individual export lines require the complete publisher report.
     if not authenticated:
         if order_id and not IDENTIFIER.fullmatch(order_id):
             raise HTTPException(400, "Invalid order")
@@ -147,6 +192,7 @@ def process_postback(p, authenticated):
             raise HTTPException(400, "Missing order or conversion ID")
         try:
             p = verified_access_trade(order_id, transaction_id)
+            transaction_id = p["transaction_id"]
         except HTTPException as exc:
             if exc.status_code == 503:
                 record_for_review("accesstrade", transaction_id, order_id)
@@ -224,30 +270,22 @@ def process_postback(p, authenticated):
                 "raw": p
             }
 
-            # Nếu đơn hàng với order_id này đã tồn tại trên Firestore thì cập nhật trực tiếp lên document gốc (tránh tạo đơn trùng)
-            updated_existing = False
-            if order_id_str:
-                existing_docs = list(db.collection("orders").where("order_id", "==", order_id_str).stream())
-                if existing_docs:
-                    if not authenticated:
-                        owner = str(existing_docs[0].to_dict().get("utm_source") or "").strip().lower()
-                        if len(existing_docs) != 1 or owner != payload_doc["utm_source"]:
-                            record_for_review("accesstrade", transaction_id, order_id)
-                            raise HTTPException(409, "Đơn hàng cần đối soát.")
-                    for ex_doc in existing_docs:
-                        update_fields = {k: v for k, v in payload_doc.items() if k not in ("transaction_id", "created_at")}
-                        db.collection("orders").document(ex_doc.id).set(update_fields, merge=True)
-                    updated_existing = True
-
-            if not updated_existing:
-                target = db.collection("orders").document(transaction_id)
-                if not authenticated:
-                    # A callback must not overwrite an unrelated existing document by ID.
-                    snapshot = target.get()
-                    if snapshot.exists and str(snapshot.to_dict().get("order_id")) != order_id:
+            if not authenticated:
+                try:
+                    outcome = save_verified_order(payload_doc)
+                except HTTPException as exc:
+                    if exc.status_code == 409:
                         record_for_review("accesstrade", transaction_id, order_id)
-                        raise HTTPException(409, "Mã giao dịch cần đối soát.")
-                target.set(payload_doc, merge=True)
+                    raise
+            else:
+                orders = db.collection("orders")
+                docs = list(orders.where("order_id", "==", order_id_str).stream()) if order_id_str else []
+                if docs:
+                    changes = {k: v for k, v in payload_doc.items() if k not in ("transaction_id", "created_at")}
+                    for doc in docs:
+                        orders.document(doc.id).set(changes, merge=True)
+                else:
+                    orders.document(transaction_id).set(payload_doc, merge=True)
 
         from routes.user import USER_WALLETS_CACHE, USER_HISTORY_CACHE, LEADERBOARD_CACHE
         from routes.admin import ADMIN_REPORTS_CACHE, ADMIN_USERS_CACHE
@@ -262,4 +300,34 @@ def process_postback(p, authenticated):
     except Exception:
         raise HTTPException(status_code=500, detail="Database write failure") from None
 
+    if not authenticated and not is_ecomobi:
+        return {"success": True, "verified": True, "result": outcome}
     return {"success": True}
+
+
+def save_verified_order(payload):
+    orders = db.collection("orders")
+    order_id = payload["order_id"]
+
+    @firestore.transactional
+    def write(transaction):
+        docs = list(orders.where("order_id", "==", order_id).stream(transaction=transaction))
+        if len(docs) > 1:
+            raise HTTPException(409, "Đơn hàng cần đối soát.")
+        target = orders.document(docs[0].id if docs else payload["transaction_id"])
+        snapshot = docs[0] if docs else target.get(transaction=transaction)
+        if not snapshot.exists:
+            transaction.create(target, payload)
+            return "created"
+        original = snapshot.to_dict()
+        if (str(original.get("order_id")) != order_id or
+                str(original.get("utm_source") or "").strip().lower() != payload["utm_source"]):
+            raise HTTPException(409, "Đơn hàng cần đối soát.")
+        changes = {k: v for k, v in payload.items() if k not in ("transaction_id", "created_at")
+                   and original.get(k) != v}
+        if not changes:
+            return "unchanged"
+        transaction.update(target, changes)
+        return "updated"
+
+    return write(db.transaction())
