@@ -27,15 +27,19 @@ def verified_access_trade(order_id, conversion_id):
         raise HTTPException(503, "Publisher API chưa cấu hình.")
     if not limiter.limiter.hit(LOOKUP_LIMIT, "postback-lookup"):
         raise HTTPException(429, "Too many lookups")
+    # Include the entire Vietnamese reporting day even when the publisher
+    # compares timezone-less local sale times against the ISO date filters.
     now = datetime.now(timezone.utc)
+    report_day = now.astimezone(timezone(timedelta(hours=7))).date()
+    until = datetime.combine(report_day, datetime.max.time(), tzinfo=timezone.utc)
     try:
         response = requests.get(
             "https://api.accesstrade.vn/v1/transactions",
             headers={"Authorization": f"Token {AT_API_KEY}", "Content-Type": "application/json"},
             params={
                 "transaction_id": order_id,
-                "since": (now - timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "until": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "since": (until - timedelta(days=366) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "until": until.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "limit": 100,
             },
             timeout=(3, 7), allow_redirects=False,
@@ -157,7 +161,7 @@ async def global_postback(request: Request):
         if not secrets.compare_digest(secret.encode(), supplied.encode()):
             raise HTTPException(403, "Forbidden")
     if not p:
-        return {"success": True, "message": "Ping ok", "tiktok_pairs": True}
+        return {"success": True, "message": "Ping ok", "tiktok_pairs": True, "report_day": "VN"}
     return await run_in_threadpool(process_postback, p, supplied is not None)
 
 

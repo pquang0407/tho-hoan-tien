@@ -161,6 +161,21 @@ class SecurityTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/postback?transaction_id=42&order_id=abc").status_code, 503)
             db.collection.assert_called_once_with("postback_review")
 
+    def test_day_filter_includes_today_in_vietnam(self):
+        from datetime import datetime, timezone
+        with patch.object(webhook, "AT_API_KEY", "test"), patch.object(webhook.requests, "get") as get, \
+                patch.object(webhook, "datetime", wraps=datetime) as clock:
+            clock.max.time.return_value = datetime.max.time()
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {"data": []}
+            for hour, day in [(9, "02"), (18, "03")]:
+                clock.now.return_value = datetime(2027, 1, 2, hour, tzinfo=timezone.utc)
+                with self.assertRaises(HTTPException):
+                    webhook.verified_access_trade("789", "12")
+                params = get.call_args.kwargs["params"]
+                self.assertEqual(params["until"], f"2027-01-{day}T23:59:59Z")
+                self.assertEqual(params["since"], f"2026-01-{day}T00:00:00Z")
+
     def test_tiktok_pair_replay_and_cancellation(self):
         with patch.object(webhook, "AT_API_KEY", "test"), patch.object(webhook, "db") as db, \
                 patch.object(webhook.requests, "get") as get:
